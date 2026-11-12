@@ -13,8 +13,10 @@
 
 class RobotTester {
 private:
-    float base_velocity = 0.0f;   // Vận tốc dài đặt (m/s)
-    float target_yaw = 0.0f;      // Góc hướng đặt (độ)
+    float base_velocity = 0.0f;     // Vận tốc dài đặt (m/s)
+    float angular_velocity = 0.0f;  // Vận tốc góc đặt (rad/s)
+    float smooth_vx = 0.0f;         // Vận tốc dài đã làm mượt gia tốc
+    float smooth_wz = 0.0f;         // Vận tốc góc đã làm mượt gia tốc
     unsigned long last_time_us = 0;
 
     float computeDt() {
@@ -29,6 +31,14 @@ private:
         return dt;
     }
 
+    // Hàm giới hạn độ dốc vận tốc (Slew-rate limiter) chống trượt bánh
+    static float rampValue(float current, float target, float max_rate, float dt) {
+        float step = max_rate * dt;
+        if (target > current + step) return current + step;
+        if (target < current - step) return current - step;
+        return target;
+    }
+
 public:
     #if APP_MODE == 2
     void updateBluetooth(RobotBluetooth &bt,
@@ -37,8 +47,7 @@ public:
                          RobotImu &imu,
                          RobotMotors &motors,
                          RobotPID &pidLeft,
-                         RobotPID &pidRight,
-                         HeadingPID &pidHeading) {
+                         RobotPID &pidRight) {
         float dt = computeDt();
         imu.update();
 
@@ -47,25 +56,28 @@ public:
             cmd.trim();
             if (cmd.startsWith("V") || cmd.startsWith("v")) {
                 base_velocity = cmd.substring(1).toFloat();
-                target_yaw = imu.getYaw();
-                bt.print("Set Velocity: ");
+                bt.print("Set Linear V: ");
                 bt.println(base_velocity, 3);
-            } else if (cmd.startsWith("Y") || cmd.startsWith("y")) {
-                target_yaw = cmd.substring(1).toFloat();
-                bt.print("Set Target Yaw: ");
-                bt.println(target_yaw, 1);
+            } else if (cmd.startsWith("W") || cmd.startsWith("w")) {
+                angular_velocity = cmd.substring(1).toFloat();
+                bt.print("Set Angular W: ");
+                bt.println(angular_velocity, 3);
             } else if (cmd.startsWith("S") || cmd.startsWith("s")) {
                 base_velocity = 0.0f;
+                angular_velocity = 0.0f;
                 pidLeft.reset();
                 pidRight.reset();
-                pidHeading.reset();
                 motors.stop();
                 bt.println("STOPPED");
             } else if (cmd.startsWith("R") || cmd.startsWith("r")) {
+                base_velocity = 0.0f;
+                angular_velocity = 0.0f;
                 leftEnc.reset();
                 rightEnc.reset();
                 imu.reset();
-                target_yaw = 0.0f;
+                pidLeft.reset();
+                pidRight.reset();
+                motors.stop();
                 bt.println("RESET OK");
             }
         }
@@ -73,18 +85,18 @@ public:
         float v_L = leftEnc.getVelocity(dt);
         float v_R = rightEnc.getVelocity(dt);
 
-        float delta_v = 0.0f;
-        if (fabsf(base_velocity) > 0.001f || fabsf(HeadingPID::normalizeAngleDeg(target_yaw - imu.getYaw())) > 1.0f) {
-            delta_v = pidHeading.compute(target_yaw, imu.getYaw(), imu.getGyroZ(), dt);
+        if (fabsf(base_velocity) < 0.001f && fabsf(angular_velocity) < 0.001f) {
+            pidLeft.reset();
+            pidRight.reset();
+            motors.stop();
+        } else {
+            float v_target_L = base_velocity - (angular_velocity * WHEEL_BASE_M * 0.5f);
+            float v_target_R = base_velocity + (angular_velocity * WHEEL_BASE_M * 0.5f);
+
+            int pwm_L = (int)pidLeft.compute(v_target_L, v_L, dt);
+            int pwm_R = (int)pidRight.compute(v_target_R, v_R, dt);
+            motors.setSpeeds(pwm_L, pwm_R);
         }
-
-        float v_target_L = base_velocity - delta_v;
-        float v_target_R = base_velocity + delta_v;
-
-        int pwm_L = (int)pidLeft.compute(v_target_L, v_L, dt);
-        int pwm_R = (int)pidRight.compute(v_target_R, v_R, dt);
-
-        motors.setSpeeds(pwm_L, pwm_R);
 
         static int print_div = 0;
         if (++print_div >= 10) {
@@ -102,7 +114,6 @@ public:
                    RobotMotors &motors,
                    RobotPID &pidLeft,
                    RobotPID &pidRight,
-                   HeadingPID &pidHeading,
                    RobotMicroROS &ros_node) {
         float dt = computeDt();
 
@@ -121,42 +132,31 @@ public:
         float v_x_measured = (v_R + v_L) * 0.5f;
         float v_theta_measured = (v_R - v_L) / WHEEL_BASE_M;
 
-        // 3. Lấy vận tốc mục tiêu từ ROS 2 (/cmd_vel)
+        // 3. Lấy vận tốc mục tiêu từ ROS 2 (/cmd_vel) và làm mượt gia tốc
         float cmd_vx = 0.0f, cmd_wz = 0.0f;
         ros_node.getCmdVel(cmd_vx, cmd_wz);
 
-        float v_target_L = 0.0f;
-        float v_target_R = 0.0f;
+        // Gia tốc tối đa: 0.8 m/s^2 (tịnh tiến) và 3.5 rad/s^2 (xoay) giúp xe khởi hành/ôm cua êm
+        smooth_vx = rampValue(smooth_vx, cmd_vx, 0.8f, dt);
+        smooth_wz = rampValue(smooth_wz, cmd_wz, 3.5f, dt);
 
-        if (fabsf(cmd_vx) < 0.001f && fabsf(cmd_wz) < 0.001f) {
+        if (fabsf(cmd_vx) < 0.001f && fabsf(cmd_wz) < 0.001f &&
+            fabsf(smooth_vx) < 0.005f && fabsf(smooth_wz) < 0.01f) {
+            smooth_vx = 0.0f;
+            smooth_wz = 0.0f;
             pidLeft.reset();
             pidRight.reset();
-            pidHeading.reset();
             motors.stop();
-            target_yaw = imu.getYaw();
-        } else if (fabsf(cmd_wz) < 0.001f) {
-            // Đi thẳng: Dùng HeadingPID khóa góc hướng chống lệch quỹ đạo
-            float delta_v = pidHeading.compute(target_yaw, imu.getYaw(), imu.getGyroZ(), dt);
-            v_target_L = cmd_vx - delta_v;
-            v_target_R = cmd_vx + delta_v;
-
-            int pwm_L = (int)pidLeft.compute(v_target_L, v_L, dt);
-            int pwm_R = (int)pidRight.compute(v_target_R, v_R, dt);
-            motors.setSpeeds(pwm_L, pwm_R);
         } else {
-            // Đang xoay theo lệnh /cmd_vel từ Teleop hoặc Nav2
-            target_yaw = imu.getYaw();
-            pidHeading.reset();
-
-            v_target_L = cmd_vx - (cmd_wz * WHEEL_BASE_M * 0.5f);
-            v_target_R = cmd_vx + (cmd_wz * WHEEL_BASE_M * 0.5f);
+            float v_target_L = smooth_vx - (smooth_wz * WHEEL_BASE_M * 0.5f);
+            float v_target_R = smooth_vx + (smooth_wz * WHEEL_BASE_M * 0.5f);
 
             int pwm_L = (int)pidLeft.compute(v_target_L, v_L, dt);
             int pwm_R = (int)pidRight.compute(v_target_R, v_R, dt);
             motors.setSpeeds(pwm_L, pwm_R);
         }
 
-        // 4. Xuất bản /telemetry (KaiaaiTelemetry2) & /imu/data ở tần số 50Hz
+        // 4. Xuất bản /telemetry (KaiaaiTelemetry2) & /imu/data ở tần số chuẩn 50Hz
         ros_node.publishData(
             v_x_measured,
             v_theta_measured,

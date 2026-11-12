@@ -53,8 +53,6 @@ private:
     bool first_odom_step = true;
     bool ros_ready = false; 
 
-    // Bộ định thời kiểm soát tốc độ gửi dữ liệu qua mạng UDP
-    unsigned long last_pub_time_ms = 0;
     unsigned long last_rssi_time_ms = 0;
     int8_t cached_rssi = 0;
 
@@ -135,6 +133,7 @@ public:
 
         Serial.println("\n[Micro-ROS] Ket noi Wi-Fi...");
         WiFi.mode(WIFI_STA);
+        WiFi.setSleep(false); // Tắt Modem Sleep để triệt tiêu độ trễ gói UDP
         WiFi.begin(ssid, password);
         
         int attempts = 0;
@@ -151,6 +150,7 @@ public:
         }
 
         set_microros_wifi_transports((char*)ssid, (char*)password, (char*)agent_ip, agent_port);
+        WiFi.setSleep(false); // Đảm bảo giữ tắt Sleep sau khi micro-ROS khởi tạo lại Wi-Fi
         delay(500); 
 
         allocator = rcl_get_default_allocator();
@@ -190,7 +190,7 @@ public:
         initStaticBuffersAndCovariances();
         rmw_uros_sync_session(1000);
         
-        Serial.println("[Micro-ROS] Telemetry2 Ready (Rate-limited to 20Hz)");
+        Serial.println("[Micro-ROS] Telemetry2 Ready (50Hz Deterministic)");
         ros_ready = true;
     }
 
@@ -228,7 +228,7 @@ public:
             first_odom_step = false;
         }
 
-        // Tích lũy vị trí Odometry liên tục ở 50Hz để không mất độ chính xác
+        // Tích lũy vị trí Odometry liên tục ở đúng nhịp 50Hz của TaskLogicControl
         float delta_s = v_x * dt;
         float mid_yaw = (prev_yaw_rad + yaw_rad) * 0.5f;
         prev_yaw_rad = yaw_rad;
@@ -236,14 +236,7 @@ public:
         pose_x += delta_s * cosf(mid_yaw);
         pose_y += delta_s * sinf(mid_yaw);
 
-        // GIỚI HẠN TẦN SỐ GỬI UDP: Chỉ gửi qua Wi-Fi mỗi 20ms (20Hz)
         unsigned long current_time_ms = millis();
-        if (current_time_ms - last_pub_time_ms < 20) {
-            return;
-        }
-        last_pub_time_ms = current_time_ms;
-
-        // Cập nhật RSSI mỗi 1 giây/lần
         if (current_time_ms - last_rssi_time_ms > 1000) {
             cached_rssi = (int8_t)WiFi.RSSI();
             last_rssi_time_ms = current_time_ms;
@@ -253,7 +246,7 @@ public:
         int32_t sec = time_ms / 1000;
         uint32_t nanosec = (time_ms % 1000) * 1000000;
 
-        // 1. ĐÓNG GÓI & GỬI KAIAAI TELEMETRY2
+        // 1. ĐÓNG GÓI & GỬI KAIAAI TELEMETRY2 (Tốc độ xả 50Hz * 250B = 12,500 B/s -> Không bao giờ đọng trễ LiDAR)
         telem_msg.stamp.sec = sec;
         telem_msg.stamp.nanosec = nanosec;
         telem_msg.seq = telem_seq++;

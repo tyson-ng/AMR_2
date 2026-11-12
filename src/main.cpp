@@ -23,24 +23,20 @@ RobotTester tester;
 RobotLidar robotLidar;
 RobotMicroROS ros_node; 
 
-// PID vòng trong (Velocity) - Có thể mở rộng giới hạn lên [-255, 255] khi chạy thực tế
+// PID vòng trong (Velocity) 
 RobotPID pidLeft(470.15, 8286.83, 0.0, -255.0, 255.0);
 RobotPID pidRight(470.15, 8286.83, 0.0, -255.0, 255.0);
-
-// PID vòng ngoài (Heading Cascade)
-HeadingPID pidHeading(0.015, 0.0005, 0.005, 0.15);
 
 void TaskLidar(void *pvParameters) {
   HardwareSerial& LidarSerial = RobotLidar::getSerial();
 
   for (;;) {
     #if APP_MODE == 3
-      // Hút toàn bộ byte thô có trong buffer UART2 đưa thẳng vào RingBuffer
       while (LidarSerial.available()) {
         uint8_t b = (uint8_t)LidarSerial.read();
         RobotLidar::pushByte(b);
       }
-      vTaskDelay(pdMS_TO_TICKS(5)); // Nghỉ 5ms nhường CPU Core 0 cho Wi-Fi
+      vTaskDelay(pdMS_TO_TICKS(2));
     #elif APP_MODE == 1
       robotLidar.update();
       vTaskDelay(pdMS_TO_TICKS(1));
@@ -52,14 +48,14 @@ void TaskLidar(void *pvParameters) {
 
 void TaskLogicControl(void *pvParameters) {
   TickType_t xLastWakeTime = xTaskGetTickCount();
-  const TickType_t xFrequency = pdMS_TO_TICKS(20); // Chu kỳ chuẩn 50Hz (dt = 0.02s)
+  const TickType_t xFrequency = pdMS_TO_TICKS(20); // Chu kỳ c50Hz (dt = 0.02s)
 
   for (;;) {
     #if APP_MODE == 2
-      tester.updateBluetooth(bt, leftMotor, rightMotor, imu, motors, pidLeft, pidRight, pidHeading);
+      tester.updateBluetooth(bt, leftMotor, rightMotor, imu, motors, pidLeft, pidRight);
       vTaskDelayUntil(&xLastWakeTime, xFrequency);
     #elif APP_MODE == 3
-      tester.updateROS(leftMotor, rightMotor, imu, motors, pidLeft, pidRight, pidHeading, ros_node);
+      tester.updateROS(leftMotor, rightMotor, imu, motors, pidLeft, pidRight, ros_node);
       vTaskDelayUntil(&xLastWakeTime, xFrequency);
     #else
       vTaskDelay(1000 / portTICK_PERIOD_MS);

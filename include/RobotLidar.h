@@ -5,7 +5,7 @@
 
 class RobotLidar {
 private:
-    static const size_t RING_BUFFER_SIZE = 2048;
+    static const size_t RING_BUFFER_SIZE = 4096;
     static uint8_t rx_ring_buf[RING_BUFFER_SIZE];
     static volatile size_t head;
     static volatile size_t tail;
@@ -64,6 +64,11 @@ public:
         lidar.init();
         lidar.start();
         Serial.println("[LIDAR] Khoi dong xong phan cung!");
+    }
+
+    // Dùng khi chạy APP_MODE 1 (Test Lidar độc lập)
+    void update() {
+        getLidar().loop();
     }
 
     // Đẩy trực tiếp 1 byte thô từ UART vào Ring Buffer
