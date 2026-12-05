@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>AMR Monitor & Control</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --card: #1c222b;
+    --border: #30363d;
+    --fg: #f0f6fc;
+    --sub: #8b949e;
+    --blue: #38bdf8;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #dc2626;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+  body {
+    margin: 0; padding: 0; background: var(--bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; height: 100dvh; overflow: hidden;
+  }
+  header {
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-shrink: 0;
+  }
+  .hdr-left { display: flex; flex-direction: column; min-width: 0; }
+  .hdr-title { font-size: 14px; font-weight: 800; display: flex; align-items: center; gap: 6px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--amber); display: inline-block; flex-shrink: 0; }
+  .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.err { background: var(--red); }
+  .hdr-sub { font-size: 11px; color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+  .btn-estop {
+    background: var(--red); color: #fff; border: none; border-radius: 8px;
+    padding: 9px 14px; font-size: 13px; font-weight: 800; letter-spacing: 0.4px;
+    cursor: pointer; flex-shrink: 0; box-shadow: 0 2px 10px rgba(220,38,38,0.45);
+  }
+  .btn-estop:active { transform: scale(0.95); background: #b91c1c; }
+
+  .telem-bar {
+    background: #11161d; border-bottom: 1px solid var(--border);
+    padding: 6px 10px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+    flex-shrink: 0;
+  }
+  .t-cell {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 7px;
+    padding: 4px 6px; text-align: center;
+  }
+  .t-lbl { font-size: 10px; color: var(--sub); }
+  .t-val { font-family: monospace; font-size: 12px; font-weight: 700; color: var(--green); margin-top: 1px; }
+
+  .status-line {
+    background: rgba(56,189,248,0.08); border-bottom: 1px solid var(--border);
+    padding: 4px 12px; font-size: 11px; color: var(--blue);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0;
+  }
+
+  .canvas-wrap {
+    position: relative; flex: 1; background: #090c10; overflow: hidden; touch-action: none;
+  }
+  canvas { width: 100%; height: 100%; display: block; }
+
+  .map-badges {
+    position: absolute; left: 10px; top: 10px; display: flex; flex-wrap: wrap; gap: 5px;
+    pointer-events: none;
+  }
+  .legend-pill {
+    background: rgba(22,27,34,0.85); border: 1px solid var(--border); border-radius: 6px;
+    padding: 3px 7px; font-size: 10px; color: var(--fg); display: flex; align-items: center; gap: 4px;
+  }
+  .swatch { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+
+  .cam-controls {
+    position: absolute; right: 10px; bottom: 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .c-btn {
+    min-width: 42px; height: 38px; padding: 0 8px; border-radius: 9px;
+    border: 1px solid var(--border); background: rgba(22,27,34,0.92);
+    color: var(--fg); font-size: 13px; font-weight: 700; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .c-btn.active { border-color: var(--green); color: var(--green); background: rgba(16,185,129,0.14); }
+
+  .ctrl-drawer {
+    background: var(--panel); border-top: 1px solid var(--border); flex-shrink: 0;
+  }
+  .drawer-hdr {
+    padding: 8px 12px; display: flex; align-items: center; justify-content: space-between;
+    cursor: pointer; background: #192029;
+  }
+  .drawer-title { font-size: 12px; font-weight: 700; color: var(--fg); }
+  .drawer-toggle { font-size: 11px; font-weight: 700; color: var(--blue); }
+
+  .drawer-body { padding: 8px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .drawer-body.collapsed { display: none; }
+
+  .speed-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 11px; color: var(--sub);
+  }
+  .speed-row input { flex: 1; }
+  .speed-row strong { color: var(--fg); font-family: monospace; min-width: 64px; text-align: right; }
+
+  .dpad-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+    max-width: 280px; width: 100%; margin: 0 auto;
+  }
+  .pad-btn {
+    height: 54px; border-radius: 12px; border: 1px solid var(--border);
+    background: var(--card); color: var(--fg); font-size: 18px; font-weight: 800;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    cursor: pointer; touch-action: none;
+  }
+  .pad-btn span { font-size: 9px; font-weight: 600; color: var(--sub); margin-top: 1px; }
+  .pad-btn.pressed { background: #16334d; border-color: var(--blue); color: var(--blue); transform: scale(0.96); }
+  .pad-stop { background: #3b1419; border-color: var(--red); color: #fca5a5; font-size: 13px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="hdr-left">
+    <div class="hdr-title"><span id="connDot" class="dot"></span> GIÁM SÁT &amp; ĐIỀU KHIỂN AMR</div>
+    <div id="connText" class="hdr-sub">Đang kết nối rosbridge :9090...</div>
+  </div>
+  <button class="btn-estop" onclick="emergencyStop()">DỪNG KHẨN</button>
+</header>
+
+<div class="telem-bar">
+  <div class="t-cell"><div class="t-lbl">Tọa độ X</div><div id="valX" class="t-val">0.00 m</div></div>
+  <div class="t-cell"><div class="t-lbl">Tọa độ Y</div><div id="valY" class="t-val">0.00 m</div></div>
+  <div class="t-cell"><div class="t-lbl">Góc hướng</div><div id="valYaw" class="t-val">0.0°</div></div>
+  <div class="t-cell"><div class="t-lbl">Vận tốc</div><div id="valVel" class="t-val">0.00 m/s</div></div>
+</div>
+
+<div id="statusText" class="status-line">Chờ dữ liệu bản đồ và vị trí từ robot...</div>
+
+<div class="canvas-wrap" id="canvasWrap">
+  <canvas id="mapCanvas"></canvas>
+
+  <div class="map-badges">
+    <div class="legend-pill"><span class="swatch" style="background:#10b981"></span>Xe AMR</div>
+    <div class="legend-pill"><span class="swatch" style="background:#ef4444"></span>LiDAR</div>
+    <div class="legend-pill"><span class="swatch" style="background:#f59e0b"></span>Đường đi</div>
+    <div class="legend-pill"><span class="swatch" style="background:#38bdf8"></span>Vệt chạy</div>
+  </div>
+
+  <div class="cam-controls">
+    <button id="btnFollow" class="c-btn" onclick="toggleFollow()">Theo xe</button>
+    <button class="c-btn" onclick="clearTrail()">Xóa vệt</button>
+    <button class="c-btn" onclick="zoomBy(1.25)">+</button>
+    <button class="c-btn" onclick="zoomBy(0.8)">−</button>
+    <button class="c-btn" onclick="resetView()">Fit</button>
+  </div>
+</div>
+
+<div class="ctrl-drawer">
+  <div class="drawer-hdr" onclick="toggleDrawer()">
+    <span class="drawer-title">ĐIỀU KHIỂN LÁI TAY TỪ XA</span>
+    <span id="drawerToggle" class="drawer-toggle">▲ Mở bảng lái</span>
+  </div>
+  <div id="drawerBody" class="drawer-body collapsed">
+    <div class="speed-row">
+      <span>Tốc độ tiến/lùi:</span>
+      <input type="range" id="linSpeed" min="0.06" max="0.20" step="0.01" value="0.10" oninput="updSpeed()">
+      <strong id="linLbl">0.10 m/s</strong>
+    </div>
+    <div class="speed-row">
+      <span>Tốc độ xoay:</span>
+      <input type="range" id="angSpeed" min="0.20" max="0.70" step="0.05" value="0.40" oninput="updSpeed()">
+      <strong id="angLbl">0.40 rad/s</strong>
+    </div>
+    <div class="dpad-grid">
+      <div></div>
+      <button class="pad-btn" data-lin="1" data-ang="0">▲<span>TIẾN</span></button>
+      <div></div>
+      <button class="pad-btn" data-lin="0" data-ang="1">↺<span>TRÁI</span></button>
+      <button class="pad-btn pad-stop" onclick="stopDrive()">STOP<span>PHANH</span></button>
+      <button class="pad-btn" data-lin="0" data-ang="-1">↻<span>PHẢI</span></button>
+      <div></div>
+      <button class="pad-btn" data-lin="-1" data-ang="0">▼<span>LÙI</span></button>
+      <div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const WS_URL = `ws://${window.location.hostname || '127.0.0.1'}:9090`;
+let ws = null;
+let mapMeta = null;
+let mapOffscreen = null;
+let robotPose = { x: 0, y: 0, yaw: 0, valid: false };
+let laserPoints = [];
+let planPoints = [];
+let trailPoints = [];
+let followRobot = false;
+
+let cam = { scale: 260, offsetX: 0, offsetY: 0, initialized: false };
+let drag = { active: false, startX: 0, startY: 0, origX: 0, origY: 0 };
+
+function connectWS() {
+  const dot = document.getElementById("connDot");
+  const txt = document.getElementById("connText");
+  ws = new WebSocket(WS_URL);
+
+  ws.onopen = () => {
+    dot.className = "dot ok";
+    txt.textContent = `Đã kết nối: ${WS_URL}`;
+    ws.send(JSON.stringify({ op: "advertise", topic: "/web/cmd", type: "std_msgs/msg/String" }));
+    ws.send(JSON.stringify({ op: "advertise", topic: "/cmd_vel", type: "geometry_msgs/msg/Twist" }));
+    ws.send(JSON.stringify({ op: "subscribe", topic: "/map", type: "nav_msgs/msg/OccupancyGrid", throttle_rate: 800 }));
+    ws.send(JSON.stringify({ op: "subscribe", topic: "/web/robot_pose", type: "geometry_msgs/msg/PoseStamped", throttle_rate: 100 }));
+    ws.send(JSON.stringify({ op: "subscribe", topic: "/scan", type: "sensor_msgs/msg/LaserScan", throttle_rate: 200 }));
+    ws.send(JSON.stringify({ op: "subscribe", topic: "/plan", type: "nav_msgs/msg/Path", throttle_rate: 300 }));
+    ws.send(JSON.stringify({ op: "subscribe", topic: "/odom", type: "nav_msgs/msg/Odometry", throttle_rate: 200 }));
+    ws.send(JSON.stringify({ op: "subscribe", topic: "/web/mission_state", type: "std_msgs/msg/String", throttle_rate: 300 }));
+  };
+
+  ws.onmessage = (ev) => {
+    try {
+      const pkt = JSON.parse(ev.data);
+      if (pkt.op !== "publish") return;
+      if (pkt.topic === "/map") onMap(pkt.msg);
+      else if (pkt.topic === "/web/robot_pose") onPose(pkt.msg);
+      else if (pkt.topic === "/scan") onScan(pkt.msg);
+      else if (pkt.topic === "/plan") onPlan(pkt.msg);
+      else if (pkt.topic === "/odom") onOdom(pkt.msg);
+      else if (pkt.topic === "/web/mission_state") onState(pkt.msg);
+    } catch (e) {}
+  };
+
+  ws.onclose = () => {
+    dot.className = "dot err";
+    txt.textContent = "Mất kết nối — đang kết nối lại...";
+    setTimeout(connectWS, 2000);
+  };
+}
+
+function emergencyStop() {
+  stopDrive();
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({
+    op: "publish",
+    topic: "/web/cmd",
+    msg: { data: JSON.stringify({ action: "estop" }) }
+  }));
+  document.getElementById("statusText").textContent = "ĐÃ GỬI LỆNH DỪNG KHẨN CẤP (E-STOP)";
+}
+
+function onMap(msg) {
+  const w = msg.info.width;
+  const h = msg.info.height;
+  mapMeta = {
+    width: w, height: h, res: msg.info.resolution,
+    ox: msg.info.origin.position.x, oy: msg.info.origin.position.y
+  };
+  const off = document.createElement("canvas");
+  off.width = w; off.height = h;
+  const octx = off.getContext("2d");
+  const img = octx.createImageData(w, h);
+  const data = msg.data;
+
+  for (let row = 0; row < h; row++) {
+    const srcRow = h - 1 - row;
+    for (let col = 0; col < w; col++) {
+      const val = data[srcRow * w + col];
+      const idx = (row * w + col) * 4;
+      let r = 24, g = 31, b = 42;
+      if (val === 0) { r = 226; g = 232; b = 240; }
+      else if (val > 50) { r = 15; g = 23; b = 42; }
+      else if (val > 0) { r = 100; g = 116; b = 139; }
+      img.data[idx] = r; img.data[idx + 1] = g; img.data[idx + 2] = b; img.data[idx + 3] = 255;
+    }
+  }
+  octx.putImageData(img, 0, 0);
+  mapOffscreen = off;
+  if (!cam.initialized) resetView();
+  drawMap();
+}
+
+function onPose(msg) {
+  const p = msg.pose.position;
+  const q = msg.pose.orientation;
+  const yaw = Math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  robotPose = { x: p.x, y: p.y, yaw: yaw, valid: true };
+
+  document.getElementById("valX").textContent = `${p.x.toFixed(2)} m`;
+  document.getElementById("valY").textContent = `${p.y.toFixed(2)} m`;
+  document.getElementById("valYaw").textContent = `${(yaw * 180 / Math.PI).toFixed(1)}°`;
+
+  const last = trailPoints[trailPoints.length - 1];
+  if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= 0.02) {
+    trailPoints.push({ x: p.x, y: p.y });
+    if (trailPoints.length > 600) trailPoints.shift();
+  }
+
+  if (followRobot) centerOnRobot();
+  drawMap();
+}
+
+function onScan(msg) {
+  if (!robotPose.valid) return;
+  const pts = [];
+  let a = msg.angle_min;
+  const step = Math.max(1, Math.floor(msg.ranges.length / 180));
+  for (let i = 0; i < msg.ranges.length; i += step) {
+    const r = msg.ranges[i];
+    if (r >= msg.range_min && r <= msg.range_max && isFinite(r)) {
+      const ang = robotPose.yaw + a;
+      pts.push({ x: robotPose.x + r * Math.cos(ang), y: robotPose.y + r * Math.sin(ang) });
+    }
+    a += msg.angle_increment * step;
+  }
+  laserPoints = pts;
+  drawMap();
+}
+
+function onPlan(msg) {
+  if (!Array.isArray(msg.poses)) return;
+  planPoints = msg.poses.map((ps) => ({ x: ps.pose.position.x, y: ps.pose.position.y }));
+  drawMap();
+}
+
+function onOdom(msg) {
+  const v = msg.twist.twist.linear.x;
+  document.getElementById("valVel").textContent = `${v.toFixed(2)} m/s`;
+}
+
+function onState(msg) {
+  try {
+    const st = JSON.parse(msg.data);
+    if (st.status) document.getElementById("statusText").textContent = st.status;
+  } catch (e) {}
+}
+
+function worldToScreen(wx, wy) {
+  return { sx: cam.offsetX + wx * cam.scale, sy: cam.offsetY - wy * cam.scale };
+}
+
+function centerOnRobot() {
+  if (!robotPose.valid) return;
+  const canvas = document.getElementById("mapCanvas");
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  cam.offsetX = rect.width * 0.5 - robotPose.x * cam.scale;
+  cam.offsetY = rect.height * 0.5 + robotPose.y * cam.scale;
+}
+
+function resetView() {
+  followRobot = false;
+  document.getElementById("btnFollow").classList.remove("active");
+  const canvas = document.getElementById("mapCanvas");
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  if (mapMeta) {
+    const mw = mapMeta.width * mapMeta.res;
+    const mh = mapMeta.height * mapMeta.res;
+    cam.scale = Math.min(rect.width / mw, rect.height / mh) * 0.88;
+    cam.offsetX = rect.width * 0.5 - (mapMeta.ox + mw * 0.5) * cam.scale;
+    cam.offsetY = rect.height * 0.5 + (mapMeta.oy + mh * 0.5) * cam.scale;
+    cam.initialized = true;
+  } else {
+    cam.scale = 260;
+    cam.offsetX = rect.width * 0.5;
+    cam.offsetY = rect.height * 0.5;
+  }
+  drawMap();
+}
+
+function zoomBy(factor) {
+  const canvas = document.getElementById("mapCanvas");
+  const rect = canvas.getBoundingClientRect();
+  const cx = rect.width * 0.5;
+  const cy = rect.height * 0.5;
+  cam.offsetX = cx - (cx - cam.offsetX) * factor;
+  cam.offsetY = cy - (cy - cam.offsetY) * factor;
+  cam.scale *= factor;
+  drawMap();
+}
+
+function toggleFollow() {
+  followRobot = !followRobot;
+  document.getElementById("btnFollow").classList.toggle("active", followRobot);
+  if (followRobot) { centerOnRobot(); drawMap(); }
+}
+
+function clearTrail() {
+  trailPoints = [];
+  drawMap();
+}
+
+function drawMap() {
+  const canvas = document.getElementById("mapCanvas");
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  if (canvas.width !== Math.floor(rect.width) || canvas.height !== Math.floor(rect.height)) {
+    canvas.width = Math.floor(rect.width);
+    canvas.height = Math.floor(rect.height);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#090c10";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  if (mapOffscreen && mapMeta) {
+    ctx.imageSmoothingEnabled = false;
+    const tl = worldToScreen(mapMeta.ox, mapMeta.oy + mapMeta.height * mapMeta.res);
+    ctx.drawImage(mapOffscreen, tl.sx, tl.sy, mapMeta.width * mapMeta.res * cam.scale, mapMeta.height * mapMeta.res * cam.scale);
+  }
+
+  // Origin crosshair
+  const orig = worldToScreen(0, 0);
+  ctx.strokeStyle = "rgba(139,148,158,0.5)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(orig.sx - 8, orig.sy); ctx.lineTo(orig.sx + 8, orig.sy);
+  ctx.moveTo(orig.sx, orig.sy - 8); ctx.lineTo(orig.sx, orig.sy + 8);
+  ctx.stroke();
+
+  // Trail (past path)
+  if (trailPoints.length > 1) {
+    ctx.strokeStyle = "rgba(56,189,248,0.75)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    trailPoints.forEach((pt, idx) => {
+      const s = worldToScreen(pt.x, pt.y);
+      if (idx === 0) ctx.moveTo(s.sx, s.sy);
+      else ctx.lineTo(s.sx, s.sy);
+    });
+    ctx.stroke();
+  }
+
+  // Planned path (/plan)
+  if (planPoints.length > 1) {
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    planPoints.forEach((pt, idx) => {
+      const s = worldToScreen(pt.x, pt.y);
+      if (idx === 0) ctx.moveTo(s.sx, s.sy);
+      else ctx.lineTo(s.sx, s.sy);
+    });
+    ctx.stroke();
+  }
+
+  // LiDAR points
+  if (laserPoints.length > 0) {
+    ctx.fillStyle = "#ef4444";
+    for (let i = 0; i < laserPoints.length; i++) {
+      const s = worldToScreen(laserPoints[i].x, laserPoints[i].y);
+      ctx.fillRect(s.sx - 1.5, s.sy - 1.5, 3, 3);
+    }
+  }
+
+  // Robot body (11cm diameter => 5.5cm radius)
+  if (robotPose.valid) {
+    const rp = worldToScreen(robotPose.x, robotPose.y);
+    const rPx = Math.max(9, 0.055 * cam.scale);
+    ctx.fillStyle = "rgba(16,185,129,0.35)";
+    ctx.strokeStyle = "#10b981";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(rp.sx, rp.sy, rPx, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    const hx = rp.sx + Math.cos(robotPose.yaw) * (rPx + 7);
+    const hy = rp.sy - Math.sin(robotPose.yaw) * (rPx + 7);
+    ctx.beginPath();
+    ctx.moveTo(rp.sx, rp.sy);
+    ctx.lineTo(hx, hy);
+    ctx.stroke();
+  }
+}
+
+// Pan map by touch/mouse drag
+const wrap = document.getElementById("canvasWrap");
+wrap.addEventListener("pointerdown", (e) => {
+  drag = { active: true, startX: e.clientX, startY: e.clientY, origX: cam.offsetX, origY: cam.offsetY };
+});
+wrap.addEventListener("pointermove", (e) => {
+  if (!drag.active) return;
+  const dx = e.clientX - drag.startX;
+  const dy = e.clientY - drag.startY;
+  if (Math.hypot(dx, dy) > 4 && followRobot) {
+    followRobot = false;
+    document.getElementById("btnFollow").classList.remove("active");
+  }
+  cam.offsetX = drag.origX + dx;
+  cam.offsetY = drag.origY + dy;
+  drawMap();
+});
+wrap.addEventListener("pointerup", () => { drag.active = false; });
+
+function toggleDrawer() {
+  const body = document.getElementById("drawerBody");
+  const tog = document.getElementById("drawerToggle");
+  const collapsed = body.classList.toggle("collapsed");
+  tog.textContent = collapsed ? "▲ Mở bảng lái" : "▼ Thu gọn";
+  setTimeout(drawMap, 50);
+}
+
+let driveTimer = null;
+function sendTwist(lin, ang) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({
+    op: "publish",
+    topic: "/cmd_vel",
+    msg: { linear: { x: lin, y: 0.0, z: 0.0 }, angular: { x: 0.0, y: 0.0, z: ang } }
+  }));
+}
+
+function stopDrive() {
+  if (driveTimer) { clearInterval(driveTimer); driveTimer = null; }
+  sendTwist(0.0, 0.0);
+  document.querySelectorAll(".pad-btn").forEach((b) => b.classList.remove("pressed"));
+}
+
+function updSpeed() {
+  document.getElementById("linLbl").textContent = `${Number(document.getElementById("linSpeed").value).toFixed(2)} m/s`;
+  document.getElementById("angLbl").textContent = `${Number(document.getElementById("angSpeed").value).toFixed(2)} rad/s`;
+}
+
+document.querySelectorAll(".pad-btn[data-lin]").forEach((btn) => {
+  const start = (e) => {
+    e.preventDefault();
+    stopDrive();
+    btn.classList.add("pressed");
+    const lin = Number(btn.dataset.lin) * Number(document.getElementById("linSpeed").value);
+    const ang = Number(btn.dataset.ang) * Number(document.getElementById("angSpeed").value);
+    sendTwist(lin, ang);
+    driveTimer = setInterval(() => sendTwist(lin, ang), 120);
+  };
+  btn.addEventListener("pointerdown", start);
+  btn.addEventListener("pointerup", stopDrive);
+  btn.addEventListener("pointerleave", stopDrive);
+  btn.addEventListener("pointercancel", stopDrive);
+});
+
+window.addEventListener("resize", drawMap);
+connectWS();
+</script>
+</body>
+</html>
