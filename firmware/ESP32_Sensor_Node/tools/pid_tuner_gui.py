@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import math
+import statistics
 import threading
 import time
 import tkinter as tk
@@ -16,13 +17,19 @@ class AutoPidTunerApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("ESP32 Auto-Tune PID (Nhận dạng động cơ & Tính PID tự động)")
-        self.root.geometry("1080x650")
+        self.root.geometry("1120x690")
         self.root.configure(bg="#0d1117")
 
         self.ser = None
         self.reading = False
         self.sim_active = False
-        self.samples = []      # [(t, ref_or_pwm, pvL, pvR)]
+        self.batch_active = False
+        self.batch_mode = None          # "OPEN" hoặc "CLOSED"
+        self.batch_total = 1
+        self.batch_current = 0
+        self.batch_results = []         # Lưu kết quả từng lần chạy
+
+        self.samples = []               # [(t, ref_or_pwm, pvL, pvR)]
         self.plot_mode = "OPEN"
         self.last_rec_pid = (470.15, 8286.83, 0.0)
 
@@ -61,7 +68,7 @@ class AutoPidTunerApp:
         body = tk.Frame(self.root, bg="#0d1117", padx=10, pady=10)
         body.pack(fill="both", expand=True)
 
-        left = tk.Frame(body, bg="#161b22", width=370, padx=12, pady=10)
+        left = tk.Frame(body, bg="#161b22", width=390, padx=12, pady=10)
         left.pack(side="left", fill="y", padx=(0, 10))
         left.pack_propagate(False)
 
@@ -78,7 +85,10 @@ class AutoPidTunerApp:
         self._row_entry(left, "Xung PWM cấp thử (80..220):", self.pwm_var)
 
         self.dur_var = tk.DoubleVar(value=2.0)
-        self._row_entry(left, "Thời gian đo đáp ứng (giây):", self.dur_var)
+        self._row_entry(left, "Thời gian đo mỗi lần (giây):", self.dur_var)
+
+        self.runs_var = tk.IntVar(value=5)
+        self._row_entry(left, "Số lần chạy lặp lấy TB (1..20):", self.runs_var)
 
         self.style_var = tk.StringVar(value="Cân bằng chuẩn (SIMC)")
         self._row_combo(left, "Đặc tính bộ PID:", self.style_var,
@@ -88,18 +98,18 @@ class AutoPidTunerApp:
                   bg="#10b981", fg="#090c10", font=("Segoe UI", 10, "bold"),
                   relief="flat", pady=8).pack(fill="x", pady=(10, 5))
 
-        self.btn_verify = tk.Button(left, text="▶ Chạy thử bộ PID vừa tính (0.12 m/s)",
+        self.btn_verify = tk.Button(left, text="▶ Chạy thử vòng kín (0.12 m/s)",
                                     command=self.run_verify, bg="#1c222b", fg="#38bdf8",
                                     font=("Segoe UI", 9, "bold"), relief="flat", pady=6)
         self.btn_verify.pack(fill="x", pady=(0, 10))
 
-        tk.Label(left, text="2. KẾT QUẢ BỘ PID ĐỀ XUẤT (TỰ ĐỘNG TÍNH)", fg="#38bdf8", bg="#161b22",
+        tk.Label(left, text="2. KẾT QUẢ BỘ PID & THỐNG KÊ TRUNG BÌNH", fg="#38bdf8", bg="#161b22",
                  font=("Segoe UI", 9, "bold")).pack(anchor="w")
 
         self.txt_result = tk.Text(left, height=16, bg="#090c10", fg="#e2e8f0",
                                   font=("Consolas", 9), relief="flat", padx=8, pady=8)
         self.txt_result.pack(fill="both", expand=True, pady=(4, 0))
-        self._set_result("Sẵn sàng.\n1. Kê cao 2 bánh xe khỏi mặt bàn.\n2. Cắm ESP32 qua cáp Type-C (APP_MODE 4).\n3. Bấm 'ĐO ĐÁP ỨNG & TỰ TÍNH PID'.")
+        self._set_result("Sẵn sàng.\n1. Kê cao 2 bánh xe khỏi mặt bàn.\n2. Cắm ESP32 qua cáp Type-C (APP_MODE 4).\n3. Chọn số lần chạy và bấm 'ĐO ĐÁP ỨNG & TỰ TÍNH PID'.")
 
         self.lbl_plot = tk.Label(right, text="ĐỒ THỊ ĐÁP ỨNG VẬN TỐC BÁNH XE (m/s):  ■ Bánh trái (Xanh lá)   ■ Bánh phải (Xanh dương)",
                                  fg="#8b949e", bg="#161b22", font=("Segoe UI", 9, "bold"))
@@ -169,29 +179,58 @@ class AutoPidTunerApp:
                     if len(p) >= 6:
                         self.samples.append((float(p[2]), float(p[3]), float(p[4]), float(p[5])))
                 elif line == "DONE_STEP":
-                    self.root.after(0, self._analyze_and_compute_pid)
+                    self.root.after(0, self._on_single_open_done)
+                elif line == "DONE_TEST":
+                    self.root.after(0, self._on_single_closed_done)
             except Exception:
                 break
 
     def stop_all(self):
+        self.batch_active = False
         self.sim_active = False
         if self.ser and self.ser.is_open:
             self.ser.write(b"STOP\n")
+        self.lbl_plot.config(text="ĐÃ DỪNG KHẨN CẤP.")
+
+    def _get_run_count(self) -> int:
+        try:
+            return max(1, min(20, int(self.runs_var.get())))
+        except Exception:
+            self.runs_var.set(1)
+            return 1
 
     def run_autotune(self):
+        if self.src_var.get().startswith("ESP32") and not (self.ser and self.ser.is_open):
+            messagebox.showwarning("Chưa kết nối", "Hãy bấm KẾT NỐI USB trước, hoặc chọn 'Mô phỏng nội bộ'!")
+            return
+
+        self.batch_active = True
+        self.batch_mode = "OPEN"
+        self.batch_total = self._get_run_count()
+        self.batch_current = 0
+        self.batch_results.clear()
+        self._start_next_open_run()
+
+    def _start_next_open_run(self):
+        if not self.batch_active:
+            return
+        self.batch_current += 1
         self.samples.clear()
         self.sim_active = False
         self.plot_mode = "OPEN"
+
         pwm = max(60, min(230, int(self.pwm_var.get())))
         dur = max(1.0, min(5.0, float(self.dur_var.get())))
 
-        self.lbl_plot.config(text=f"ĐANG ĐO ĐÁP ỨNG HỞ MẠCH (PWM = {pwm}/255 trong {dur:.1f}s)...")
-        self._set_result(f"Đang cấp xung PWM = {pwm} cho 2 động cơ trong {dur:.1f} giây...\nVui lòng chờ xe quay xong để tính toán...")
+        self.lbl_plot.config(
+            text=f"ĐANG ĐO HỞ MẠCH LẦN {self.batch_current}/{self.batch_total} (PWM = {pwm}/255, {dur:.1f}s)..."
+        )
+        self._set_result(
+            f"Đang chạy lần {self.batch_current}/{self.batch_total} (PWM = {pwm} trong {dur:.1f}s)...\n"
+            f"Hệ thống tự nghỉ 1.5s giữa các lần để bánh xe dừng hẳn."
+        )
 
         if self.src_var.get().startswith("ESP32"):
-            if not (self.ser and self.ser.is_open):
-                messagebox.showwarning("Chưa kết nối", "Hãy bấm KẾT NỐI USB trước, hoặc chọn 'Mô phỏng nội bộ'!")
-                return
             self.ser.write(f"STEP,{pwm},{dur:.2f}\n".encode("utf-8"))
         else:
             self.sim_active = True
@@ -209,7 +248,7 @@ class AutoPidTunerApp:
             time.sleep(dt)
         if self.sim_active:
             self.sim_active = False
-            self.root.after(0, self._analyze_and_compute_pid)
+            self.root.after(0, self._on_single_open_done)
 
     @staticmethod
     def _identify_fopdt(t_arr, u_pwm, y_arr):
@@ -258,66 +297,136 @@ class AutoPidTunerApp:
         td_pid = (tau * L) / (2.0 * tau + L)
         return (kp_pi, ki_pi, 0.0), (kp_pid, kp_pid / ti_pid, kp_pid * td_pid)
 
-    def _analyze_and_compute_pid(self):
+    def _on_single_open_done(self):
         pts = list(self.samples)
         if len(pts) < 15:
-            self._set_result(f"Lỗi: Chỉ nhận được {len(pts)} mẫu từ ESP32.\nKiểm tra kết nối USB Type-C!")
+            self.batch_active = False
+            self._set_result(f"Lỗi lần {self.batch_current}: Chỉ nhận được {len(pts)} mẫu từ ESP32.")
             return
+
         t_arr = [p[0] for p in pts]
         u_pwm = pts[-1][1]
         vl_arr = [p[2] for p in pts]
         vr_arr = [p[3] for p in pts]
         id_l = self._identify_fopdt(t_arr, u_pwm, vl_arr)
         id_r = self._identify_fopdt(t_arr, u_pwm, vr_arr)
+
         if not id_l or not id_r:
+            self.batch_active = False
             avg_l = sum(vl_arr[-10:]) / min(10, len(vl_arr))
             avg_r = sum(vr_arr[-10:]) / min(10, len(vr_arr))
             self._set_result(
-                f"Lỗi đọc Encoder (Số mẫu={len(pts)}):\n"
+                f"Lỗi đọc Encoder ở lần {self.batch_current} (Mẫu={len(pts)}):\n"
                 f"- Vận tốc đo bánh Trái: {avg_l:.4f} m/s\n"
-                f"- Vận tốc đo bánh Phải: {avg_r:.4f} m/s\n\n"
-                f"Kiểm tra dây tín hiệu Encoder hoặc cấp nguồn 3.3V cho Encoder!"
+                f"- Vận tốc đo bánh Phải: {avg_r:.4f} m/s"
             )
             return
 
-        pi_l, pid_l = self._compute_gains(*id_l[:3])
-        pi_r, pid_r = self._compute_gains(*id_r[:3])
-        avg_pi = tuple(0.5 * (pi_l[i] + pi_r[i]) for i in range(3))
-        avg_pid = tuple(0.5 * (pid_l[i] + pid_r[i]) for i in range(3))
-        self.last_rec_pid = avg_pi
+        pi_l, _ = self._compute_gains(*id_l[:3])
+        pi_r, _ = self._compute_gains(*id_r[:3])
+        run_rec = {
+            "run": self.batch_current,
+            "pwm": u_pwm,
+            "vL": id_l[3], "KL": id_l[0], "tauL": id_l[1] * 1000.0, "LL": id_l[2] * 1000.0,
+            "kpL": pi_l[0], "kiL": pi_l[1],
+            "vR": id_r[3], "KR": id_r[0], "tauR": id_r[1] * 1000.0, "LR": id_r[2] * 1000.0,
+            "kpR": pi_r[0], "kiR": pi_r[1],
+        }
+        self.batch_results.append(run_rec)
+        print(
+            f"[HỞ MẠCH #{run_rec['run']}/{self.batch_total}] "
+            f"Trái: v_ss={run_rec['vL']:+.4f} m/s, K={run_rec['KL']:.5f}, tau={run_rec['tauL']:.1f}ms, Kp={run_rec['kpL']:.2f}, Ki={run_rec['kiL']:.2f} | "
+            f"Phải: v_ss={run_rec['vR']:+.4f} m/s, K={run_rec['KR']:.5f}, tau={run_rec['tauR']:.1f}ms, Kp={run_rec['kpR']:.2f}, Ki={run_rec['kiR']:.2f}",
+            flush=True
+        )
 
-        warn = ""
-        if id_l[3] < 0 or id_r[3] < 0:
-            warn = "\n[Lưu ý] Một bánh đang quay ngược chiều (+ / - trái dấu).\n"
+        if self.batch_active and self.batch_current < self.batch_total:
+            self.lbl_plot.config(
+                text=f"XONG LẦN {self.batch_current}/{self.batch_total} — Đang nghỉ 1.5s trước lần kế tiếp..."
+            )
+            self.root.after(1500, self._start_next_open_run)
+        else:
+            self.batch_active = False
+            self._finalize_open_batch()
 
-        self.lbl_plot.config(text="KẾT QUẢ ĐO ĐÁP ỨNG BẬC THANG (m/s):  ■ Bánh trái (Xanh lá)   ■ Bánh phải (Xanh dương)")
+    def _finalize_open_batch(self):
+        rows = self.batch_results
+        n = len(rows)
+
+        def mean_sd(vals):
+            m = statistics.mean(vals)
+            sd = statistics.stdev(vals) if len(vals) > 1 else 0.0
+            return m, sd
+
+        vL_m, vL_sd = mean_sd([r["vL"] for r in rows])
+        KL_m, KL_sd = mean_sd([r["KL"] for r in rows])
+        tauL_m, tauL_sd = mean_sd([r["tauL"] for r in rows])
+        kpL_m, kpL_sd = mean_sd([r["kpL"] for r in rows])
+        kiL_m, kiL_sd = mean_sd([r["kiL"] for r in rows])
+
+        vR_m, vR_sd = mean_sd([r["vR"] for r in rows])
+        KR_m, KR_sd = mean_sd([r["KR"] for r in rows])
+        tauR_m, tauR_sd = mean_sd([r["tauR"] for r in rows])
+        kpR_m, kpR_sd = mean_sd([r["kpR"] for r in rows])
+        kiR_m, kiR_sd = mean_sd([r["kiR"] for r in rows])
+
+        avg_kp = 0.5 * (kpL_m + kpR_m)
+        avg_ki = 0.5 * (kiL_m + kiR_m)
+        self.last_rec_pid = (avg_kp, avg_ki, 0.0)
+
+        self.lbl_plot.config(
+            text=f"HOÀN TẤT {n} LẦN ĐO HỞ MẠCH:  ■ Bánh trái (Xanh lá)   ■ Bánh phải (Xanh dương)"
+        )
+
         report = (
-            f"=== 1. NHẬN DẠNG ĐỘNG CƠ (PWM={u_pwm:.0f}) ===\n"
-            f"Bánh Trái: v_ss={id_l[3]:+.3f} m/s | K={id_l[0]:.5f} | tau={id_l[1]*1000:.0f}ms\n"
-            f"Bánh Phải: v_ss={id_r[3]:+.3f} m/s | K={id_r[0]:.5f} | tau={id_r[1]*1000:.0f}ms{warn}\n"
-            f"=== 2. BỘ PI ĐỀ XUẤT (Khuyên dùng - Không nhiễu D) ===\n"
-            f"Bánh Trái : Kp = {pi_l[0]:.2f},  Ki = {pi_l[1]:.2f},  Kd = 0.0\n"
-            f"Bánh Phải : Kp = {pi_r[0]:.2f},  Ki = {pi_r[1]:.2f},  Kd = 0.0\n"
-            f"Trung bình: Kp = {avg_pi[0]:.2f},  Ki = {avg_pi[1]:.2f},  Kd = 0.0\n\n"
-            f"=== 3. BỘ PID ĐẦY ĐỦ (Có khâu D) ===\n"
-            f"Trung bình: Kp = {avg_pid[0]:.2f},  Ki = {avg_pid[1]:.2f},  Kd = {avg_pid[2]:.2f}\n\n"
-            f"--- Mã C++ tham khảo cho main.cpp ---\n"
-            f"RobotPID pidLeft({pi_l[0]:.2f}, {pi_l[1]:.2f}, 0.0, -255.0, 255.0);\n"
-            f"RobotPID pidRight({pi_r[0]:.2f}, {pi_r[1]:.2f}, 0.0, -255.0, 255.0);"
+            f"=== THỐNG KÊ TRUNG BÌNH ({n} LẦN, PWM={rows[-1]['pwm']:.0f}) ===\n"
+            f"[Bánh Trái]\n"
+            f"  v_ss = {vL_m:+.4f} ± {vL_sd:.4f} m/s\n"
+            f"  K    = {KL_m:.5f} ± {KL_sd:.5f}\n"
+            f"  tau  = {tauL_m:.1f} ± {tauL_sd:.1f} ms\n"
+            f"  PI   : Kp = {kpL_m:.2f} (±{kpL_sd:.2f}), Ki = {kiL_m:.2f} (±{kiL_sd:.2f})\n\n"
+            f"[Bánh Phải]\n"
+            f"  v_ss = {vR_m:+.4f} ± {vR_sd:.4f} m/s\n"
+            f"  K    = {KR_m:.5f} ± {KR_sd:.5f}\n"
+            f"  tau  = {tauR_m:.1f} ± {tauR_sd:.1f} ms\n"
+            f"  PI   : Kp = {kpR_m:.2f} (±{kpR_sd:.2f}), Ki = {kiR_m:.2f} (±{kiR_sd:.2f})\n\n"
+            f"--- Mã C++ chuẩn (Trung bình {n} lần) ---\n"
+            f"RobotPID pidLeft({kpL_m:.2f}, {kiL_m:.2f}, 0.0, -255.0, 255.0);\n"
+            f"RobotPID pidRight({kpR_m:.2f}, {kiR_m:.2f}, 0.0, -255.0, 255.0);"
         )
         self._set_result(report)
+        print(f"\n{report}\n", flush=True)
 
     def run_verify(self):
+        if self.src_var.get().startswith("ESP32") and not (self.ser and self.ser.is_open):
+            messagebox.showwarning("Chưa kết nối", "Hãy bấm KẾT NỐI USB trước!")
+            return
+
+        self.batch_active = True
+        self.batch_mode = "CLOSED"
+        self.batch_total = self._get_run_count()
+        self.batch_current = 0
+        self.batch_results.clear()
+        self._start_next_closed_run()
+
+    def _start_next_closed_run(self):
+        if not self.batch_active:
+            return
+        self.batch_current += 1
         kp, ki, kd = self.last_rec_pid
         self.samples.clear()
         self.sim_active = False
         self.plot_mode = "CLOSED"
-        self.lbl_plot.config(text=f"KIỂM CHỨNG VÒNG KÍN (SP=0.12 m/s | Kp={kp:.1f}, Ki={ki:.1f}):  ■ Đặt (Cam)  ■ Trái  ■ Phải")
+
+        self.lbl_plot.config(
+            text=f"KIỂM CHỨNG VÒNG KÍN LẦN {self.batch_current}/{self.batch_total} (SP=0.12 m/s | Kp={kp:.1f}, Ki={ki:.1f})"
+        )
+        self._set_result(
+            f"Đang chạy thử vòng kín lần {self.batch_current}/{self.batch_total}...\n"
+            f"SP = 0.12 m/s | Kp = {kp:.2f}, Ki = {ki:.2f}"
+        )
 
         if self.src_var.get().startswith("ESP32"):
-            if not (self.ser and self.ser.is_open):
-                messagebox.showwarning("Chưa kết nối", "Hãy bấm KẾT NỐI USB trước!")
-                return
             self.ser.write(f"TEST,{kp:.2f},{ki:.2f},{kd:.2f},0.12,2.2\n".encode("utf-8"))
         else:
             self.sim_active = True
@@ -339,40 +448,147 @@ class AutoPidTunerApp:
             vr += (dt / 0.066) * (0.00192 * ur - vr)
             self.samples.append((t, sp, vl, vr))
             time.sleep(dt)
-        self.sim_active = False
+        if self.sim_active:
+            self.sim_active = False
+            self.root.after(0, self._on_single_closed_done)
+
+    def _on_single_closed_done(self):
+        pts = list(self.samples)
+        active = [p for p in pts if p[1] > 0.01]
+        if len(active) >= 10:
+            sp = active[-1][1]
+            tail = active[int(len(active) * 0.5):]
+            mean_l = sum(abs(p[2]) for p in tail) / len(tail)
+            mean_r = sum(abs(p[3]) for p in tail) / len(tail)
+            max_l = max(abs(p[2]) for p in active)
+            max_r = max(abs(p[3]) for p in active)
+            os_l = max(0.0, (max_l - sp) / sp * 100.0)
+            os_r = max(0.0, (max_r - sp) / sp * 100.0)
+            err_l = abs(sp - mean_l)
+            err_r = abs(sp - mean_r)
+
+            rec = {
+                "run": self.batch_current, "sp": sp,
+                "meanL": mean_l, "errL": err_l, "osL": os_l,
+                "meanR": mean_r, "errR": err_r, "osR": os_r,
+            }
+            self.batch_results.append(rec)
+            print(
+                f"[VÒNG KÍN #{rec['run']}/{self.batch_total}] SP={sp:.3f} m/s | "
+                f"Trái: TB={mean_l:.4f} m/s (Sai số={err_l:.4f}, Vọt lố={os_l:.1f}%) | "
+                f"Phải: TB={mean_r:.4f} m/s (Sai số={err_r:.4f}, Vọt lố={os_r:.1f}%)",
+                flush=True
+            )
+
+        if self.batch_active and self.batch_current < self.batch_total:
+            self.lbl_plot.config(
+                text=f"XONG VÒNG KÍN {self.batch_current}/{self.batch_total} — Nghỉ 1.5s trước lần kế tiếp..."
+            )
+            self.root.after(1500, self._start_next_closed_run)
+        else:
+            self.batch_active = False
+            self._finalize_closed_batch()
+
+    def _finalize_closed_batch(self):
+        rows = self.batch_results
+        n = len(rows)
+        if not rows:
+            return
+
+        def mean_sd(vals):
+            m = statistics.mean(vals)
+            sd = statistics.stdev(vals) if len(vals) > 1 else 0.0
+            return m, sd
+
+        mL_m, mL_sd = mean_sd([r["meanL"] for r in rows])
+        eL_m, eL_sd = mean_sd([r["errL"] for r in rows])
+        oL_m, oL_sd = mean_sd([r["osL"] for r in rows])
+
+        mR_m, mR_sd = mean_sd([r["meanR"] for r in rows])
+        eR_m, eR_sd = mean_sd([r["errR"] for r in rows])
+        oR_m, oR_sd = mean_sd([r["osR"] for r in rows])
+
+        kp, ki, _ = self.last_rec_pid
+        self.lbl_plot.config(
+            text=f"HOÀN TẤT {n} LẦN KIỂM CHỨNG VÒNG KÍN (SP=0.12 m/s):  ■ Đặt (Cam)  ■ Trái  ■ Phải"
+        )
+        report = (
+            f"=== THỐNG KÊ VÒNG KÍN ({n} LẦN, SP=0.12 m/s) ===\n"
+            f"Tham số nạp: Kp = {kp:.2f}, Ki = {ki:.2f}, Kd = 0.0\n\n"
+            f"[Bánh Trái]\n"
+            f"  Vận tốc xác lập = {mL_m:.4f} ± {mL_sd:.4f} m/s\n"
+            f"  Sai số xác lập  = {eL_m:.4f} ± {eL_sd:.4f} m/s\n"
+            f"  Độ vọt lố       = {oL_m:.1f} ± {oL_sd:.1f} %\n\n"
+            f"[Bánh Phải]\n"
+            f"  Vận tốc xác lập = {mR_m:.4f} ± {mR_sd:.4f} m/s\n"
+            f"  Sai số xác lập  = {eR_m:.4f} ± {eR_sd:.4f} m/s\n"
+            f"  Độ vọt lố       = {oR_m:.1f} ± {oR_sd:.1f} %"
+        )
+        self._set_result(report)
+        print(f"\n{report}\n", flush=True)
 
     def _draw_loop(self):
         cv = self.canvas
         cv.delete("all")
         w, h = cv.winfo_width(), cv.winfo_height()
-        if w > 80 and h > 60:
+        if w > 100 and h > 80:
             pts = list(self.samples)
-            all_vals = [0.0, 0.16] + [v for p in pts for v in (p[1], p[2], p[3])]
-            y_max = max(all_vals) * 1.15
-            y_min = min(all_vals) * 1.15 if min(all_vals) < -0.005 else 0.0
-            span = max(y_max - y_min, 0.05)
 
+            # Auto-scale sát theo biên độ tín hiệu thực tế (không bị ép bởi ngưỡng cứng 0.16)
+            vals = []
+            for p in pts:
+                vals.extend([p[2], p[3]])
+                if self.plot_mode == "CLOSED":
+                    vals.append(p[1])
+
+            if vals:
+                raw_max = max(vals)
+                raw_min = min(vals)
+                data_span = max(raw_max - raw_min, 0.005)
+                pad = data_span * 0.14
+                y_max = raw_max + pad
+                y_min = raw_min - pad if raw_min < -0.002 else 0.0
+            else:
+                y_max, y_min = 0.25, 0.0
+
+            span = max(y_max - y_min, 0.005)
+            x0, x1 = 64, w - 16
+            y0, y1 = 16, h - 24
+            pw, ph = x1 - x0, y1 - y0
+
+            # Lưới ngang & nhãn trục Y tự động chia 5 mức
             for g in range(5):
-                y = 14 + (g / 4.0) * (h - 28)
-                cv.create_line(56, y, w - 12, y, fill="#1e293b")
+                y = y0 + (g / 4.0) * ph
+                cv.create_line(x0, y, x1, y, fill="#1e293b")
                 val = y_max - (g / 4.0) * span
-                cv.create_text(52, y, text=f"{val:+.3f}" if y_min < 0 else f"{val:.3f}",
-                               fill="#64748b", anchor="e", font=("Consolas", 8))
+                cv.create_text(x0 - 6, y, text=f"{val:+.3f}" if y_min < 0 else f"{val:.3f}",
+                               fill="#94a3b8", anchor="e", font=("Consolas", 8))
+
+            # Đường mốc 0 m/s nếu có giá trị âm
+            if y_min < 0 < y_max:
+                y_zero = y0 + (1.0 - (0.0 - y_min) / span) * ph
+                cv.create_line(x0, y_zero, x1, y_zero, fill="#475569", dash=(4, 3))
+
+            # Lưới dọc theo thời gian thực (giây)
+            t_max = max((pts[-1][0] if pts else 2.0), 0.5)
+            for gx in range(5):
+                x = x0 + (gx / 4.0) * pw
+                cv.create_line(x, y0, x, y1, fill="#161f2c")
+                t_val = (gx / 4.0) * t_max
+                cv.create_text(x, y1 + 11, text=f"{t_val:.1f}s", fill="#64748b", font=("Consolas", 8))
 
             if len(pts) >= 2:
-                x0, pw, ph = 60, w - 72, h - 28
-                n = len(pts)
                 series = [(2, "#10b981"), (3, "#38bdf8")]
                 if self.plot_mode == "CLOSED":
                     series.insert(0, (1, "#f59e0b"))
                 for col, color in series:
                     coords = []
-                    for i, pt in enumerate(pts):
-                        x = x0 + (i / max(n - 1, 1)) * pw
+                    for pt in pts:
+                        x = x0 + (pt[0] / t_max) * pw
                         norm = (pt[col] - y_min) / span
-                        y = 14 + (1.0 - max(0.0, min(1.0, norm))) * ph
+                        y = y0 + (1.0 - max(0.0, min(1.0, norm))) * ph
                         coords.extend((x, y))
-                    cv.create_line(*coords, fill=color, width=2)
+                    cv.create_line(*coords, fill=color, width=2.2)
         self.root.after(40, self._draw_loop)
 
 
